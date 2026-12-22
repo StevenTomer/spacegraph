@@ -14,9 +14,9 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Footer, Label, Static
+from textual.widgets import Button, DataTable, Footer, Input, Label, Static
 
-from .remote import RemoteError, RemoteScanner, RemoteTarget, parse_remote
+from .remote import RemoteError, RemoteScanner, RemoteTarget, parse_remote, remote_delete
 from .scan import Node, Scanner, fmt_size
 from . import __version__
 from . import filetypes
@@ -86,6 +86,48 @@ class Confirm(ModalScreen[bool]):
         self.dismiss(value)
 
 
+class TypedConfirm(ModalScreen[bool]):
+    """A confirmation that only goes ahead once `word` has been typed exactly."""
+    DEFAULT_CSS = """
+    TypedConfirm { align: center middle; }
+    TypedConfirm #dialog { width: 76; height: auto; padding: 1 2;
+                           border: thick $error; background: $surface; }
+    TypedConfirm #dialog Label { width: 100%; margin-bottom: 1; }
+    TypedConfirm #buttons { height: auto; align: right middle; margin-top: 1; }
+    TypedConfirm #buttons Button { margin-left: 2; }
+    """
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, message: str, word: str, yes: str):
+        super().__init__()
+        self.message, self.word, self.yes = message, word, yes
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog"):
+            yield Label(self.message)
+            yield Label(Text.assemble("Type ", (self.word, "bold"), " to confirm:"))
+            yield Input(placeholder=self.word, id="word")
+            with Horizontal(id="buttons"):
+                yield Button("Cancel", id="no")
+                yield Button(self.yes, variant="error", id="yes", disabled=True)
+
+    def on_mount(self) -> None:
+        self.query_one(Input).focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self.query_one("#yes", Button).disabled = event.value != self.word
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.value == self.word:
+            self.dismiss(True)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "yes" and self.query_one(Input).value == self.word)
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class SpacegraphApp(App):
     TITLE = "spacegraph"
     CSS = """
@@ -107,6 +149,7 @@ class SpacegraphApp(App):
         Binding("c", "toggle_colors", "Colors"),
         Binding("o", "open", "Open"),
         Binding("d", "trash", "Trash"),
+        Binding("d", "delete_remote", "Delete"),
         Binding("r", "rescan", "Rescan"),
         Binding("q", "quit", "Quit"),
     ]
@@ -454,6 +497,14 @@ class SpacegraphApp(App):
     def action_move(self, dx: int, dy: int) -> None:
         self.map.move_selection(dx, dy)
 
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        # One "d" key: trash for local folders, permanent delete for remote ones.
+        if action == "trash":
+            return not self.remote
+        if action == "delete_remote":
+            return bool(self.remote)
+        return True
+
     def _local_only(self, what: str) -> bool:
         if self.remote:
             self.notify(f"{what} only works for folders on this computer.", severity="warning")
@@ -500,7 +551,72 @@ class SpacegraphApp(App):
             return
         self.call_from_thread(self._removed, node)
 
-    def _removed(self, node: Node) -> None:
+    def action_delete_remote(self) -> None:
+        node = self._target()
+        if node is None or node.other or not self.remote:
+            return
+        if self.scanning:
+            self.notify("Wait for the scan to finish first.", severity="warning")
+            return
+        if node.parent is None:
+            self.notify("Can't delete the folder being scanned.", severity="warning")
+            return
+        what = f"{node.count:,} items, " if node.is_dir else ""
+        message = (f"Permanently delete on {self.remote.dest}?\n\n{self.display(node)}\n"
+                   f"({what}{fmt_size(node.size)})\n\n"
+                   "This can't be undone: there is no trash on the remote machine.")
+
+        def done(yes: bool | None) -> None:
+            if yes:
+                self._delete_remote(node)
+
+        self.push_screen(TypedConfirm(message, node.name, "Delete permanently"), done)
+
+    @work(thread=True, group="delete")
+    def _delete_remote(self, node: Node, batch: bool = True) -> None:
+        try:
+            failures, first = remote_delete(self.remote, node.path(), self.root.name,
+                                            node.is_dir, batch=batch)
+        except RemoteError as e:
+            if e.login and batch:
+                self.call_from_thread(self._delete_with_login, node)
+            else:
+                self.call_from_thread(self.notify, f"Could not delete {node.name}: {e}",
+                                      severity="error", timeout=10)
+            return
+        if failures:
+            self.call_from_thread(self._delete_partly_failed, node, failures, first)
+        else:
+            self.call_from_thread(self._removed, node, "Deleted")
+
+    def _delete_with_login(self, node: Node) -> None:
+        """The shared connection has closed: log in again in the terminal."""
+        try:
+            with self.suspend():
+                print(f"Connecting to {self.remote.dest} to delete {node.name}…", flush=True)
+                failures, first = remote_delete(self.remote, node.path(), self.root.name,
+                                                node.is_dir, batch=False)
+        except RemoteError as e:
+            self.notify(f"Could not delete {node.name}: {e}", severity="error", timeout=10)
+            return
+        except Exception:  # noqa: BLE001 - suspend is not supported everywhere
+            self.notify(f"Could not delete {node.name}: ssh needs a password, and this "
+                        "terminal can't hand over to it. Use a key or an agent.",
+                        severity="error", timeout=10)
+            return
+        if failures:
+            self._delete_partly_failed(node, failures, first)
+        else:
+            self._removed(node, "Deleted")
+
+    def _delete_partly_failed(self, node: Node, failures: int, first: str) -> None:
+        self.notify(f"Some of {node.name} could not be deleted ({failures:,} errors; first: "
+                    f"{first}). Rescanning to show what is left.", severity="error", timeout=12)
+        parent = node.parent
+        target = RemoteTarget(self.remote.dest, parent.path(), self.remote.port)
+        self._start_scan(RemoteScanner(target, self.one_filesystem), parent)
+
+    def _removed(self, node: Node, verb: str = "Moved to trash:") -> None:
         view = self.map.view
         if view.is_within(node):
             view = node.parent
@@ -508,7 +624,7 @@ class SpacegraphApp(App):
         self._legend_cache.clear()
         self.map.clear_type_cache()
         self._set_view(view)
-        self.notify(f"Moved {node.name} to trash ({fmt_size(node.size)})")
+        self.notify(f"{verb} {node.name} ({fmt_size(node.size)})")
 
     def action_rescan(self) -> None:
         if self.scanning:

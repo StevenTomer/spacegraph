@@ -131,8 +131,22 @@ def parse_remote(spec: str) -> RemoteTarget | None:
     return RemoteTarget(m["dest"], m["path"])
 
 
+def ssh_args(target: RemoteTarget, batch: bool) -> list[str]:
+    """ssh arguments to run python3 on `target`, reading a program from stdin."""
+    args = ssh_command()
+    if not IS_WINDOWS and args == ["ssh"]:
+        # Share one connection, so rescans don't ask for a password again.
+        args += ["-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/spacegraph-%C",
+                 "-o", "ControlPersist=600"]
+    if batch:
+        args += ["-o", "BatchMode=yes"]
+    if target.port:
+        args += ["-p", str(target.port)]
+    return args + [target.dest, "python3 -"]
+
+
 class RemoteError(Exception):
-    pass
+    login = False  # True if logging in again (with a password) might help
 
 
 def ssh_command() -> list[str]:
@@ -159,16 +173,7 @@ class RemoteScanner(Scanner):
         self.disk: tuple[int, int, int] | None = None  # total, used, free
 
     def _args(self, batch: bool) -> list[str]:
-        args = ssh_command()
-        if not IS_WINDOWS and args == ["ssh"]:
-            # Share one connection, so rescans don't ask for a password again.
-            args += ["-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/spacegraph-%C",
-                     "-o", "ControlPersist=600"]
-        if batch:
-            args += ["-o", "BatchMode=yes"]
-        if self.target.port:
-            args += ["-p", str(self.target.port)]
-        return args + [self.target.dest, "python3 -"]
+        return ssh_args(self.target, batch)
 
     def connect(self, batch: bool = False) -> None:
         """Start the remote scan and read its header. Raises RemoteError."""
@@ -276,3 +281,83 @@ class RemoteScanner(Scanner):
         self._errfile.close()
 
     lost = False  # the connection dropped before the scan finished
+
+
+DELETE_SCRIPT = r"""
+import os, shutil, stat, sys
+PATH, ROOT, IS_DIR = %(path)r, %(root)r, %(is_dir)r
+def say(line):
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+def norm(p):
+    return os.path.normcase(os.path.realpath(p))
+try:
+    st = os.lstat(PATH)
+except OSError as e:
+    say("REFUSED %%s" %% e)
+    sys.exit(0)
+root = norm(ROOT)
+parent = norm(os.path.dirname(PATH))  # the item itself may be a link: never resolve it
+sep = os.sep.encode()
+if os.path.basename(PATH) in (b"", b".", b"..") or not (
+        parent == root or parent.startswith(root.rstrip(sep) + sep)):
+    say("REFUSED it is not inside the scanned folder")
+    sys.exit(0)
+if stat.S_ISDIR(st.st_mode) != IS_DIR:
+    say("REFUSED it changed since the scan")
+    sys.exit(0)
+errors = []
+if IS_DIR:
+    def failed(func, path, exc):
+        errors.append(exc[1] if isinstance(exc, tuple) else exc)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(PATH, onexc=failed)
+    else:
+        shutil.rmtree(PATH, onerror=failed)
+else:
+    try:
+        os.remove(PATH)
+    except OSError as e:
+        errors.append(e)
+if errors:
+    say("PARTIAL %%d %%s" %% (len(errors), errors[0]))
+else:
+    say("OK")
+"""
+
+
+def _fsencode(path: str) -> bytes:
+    # Local names were decoded from the remote's bytes; undo that exactly.
+    return path.encode("utf-8", "surrogateescape")
+
+
+def remote_delete(target: RemoteTarget, path: str, root: str, is_dir: bool,
+                  batch: bool = True) -> tuple[int, str]:
+    """Permanently delete `path` on the remote machine.
+
+    The remote side refuses anything that is not strictly inside `root`, and
+    anything whose kind (folder or not) differs from `is_dir`. A symbolic
+    link is removed as a link; what it points to is never touched.
+
+    Returns (failures, first error): (0, "") when everything was deleted.
+    Raises RemoteError if nothing was deleted (can't connect, refused).
+    """
+    script = DELETE_SCRIPT % {"path": _fsencode(path), "root": _fsencode(root),
+                              "is_dir": is_dir}
+    try:
+        proc = subprocess.run(ssh_args(target, batch), input=script.encode(),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        raise RemoteError(f"could not run ssh: {e}") from e
+    out = proc.stdout.decode("utf-8", "replace").strip()
+    if out == "OK":
+        return 0, ""
+    if out.startswith("PARTIAL "):
+        _, count, first = out.split(" ", 2)
+        return int(count), first
+    if out.startswith("REFUSED "):
+        raise RemoteError(f"Not deleted: {out[len('REFUSED '):]}")
+    err = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+    error = RemoteError(err[-1] if err else f"ssh failed (exit status {proc.returncode})")
+    error.login = proc.returncode == 255
+    raise error

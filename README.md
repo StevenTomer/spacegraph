@@ -52,7 +52,7 @@ of the disk and how much is free.
 | `c` | color by folder depth or by file type |
 | Tab | switch between the map and the list |
 | `o` | open with the system's default app |
-| `d` | move to the trash (asks first) |
+| `d` | move to the trash (asks first); on a remote folder, delete permanently |
 | `r` | rescan the current view |
 | `q` | quit |
 
@@ -76,7 +76,15 @@ large trees load quickly.
 
 On Linux and macOS the connection stays open for ten minutes (an ssh
 control socket in `~/.ssh`), so `r` rescans without logging in again.
-Opening files and moving them to the trash only work for local folders.
+
+There's no trash on the far side, so on a remote folder `d` deletes
+permanently. You have to type the item's name to confirm. The remote
+side also refuses anything outside the scanned folder, the scanned folder
+itself, and anything that has changed between file and folder since the
+scan. A symbolic link is removed as a link; what it points to is left alone.
+If some of it can't be deleted (permissions, say), spacegraph tells you
+and rescans that folder to show what's left. Opening files (`o`) only
+works for local folders.
 
 ## Colors
 
