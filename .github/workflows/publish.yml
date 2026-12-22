@@ -1,6 +1,6 @@
 # Publishes to PyPI when a GitHub release is published.
 # One-time setup: add this repository as a "trusted publisher" for the
-# spacegraph project on pypi.org (workflow: publish.yml, environment: pypi).
+# spacegraph-cli project on pypi.org (workflow: publish.yml, environment: pypi).
 name: publish
 on:
   release:

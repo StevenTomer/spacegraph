@@ -12,11 +12,16 @@ Runs on Linux, macOS and Windows: anywhere Python and a modern terminal do.
 
 With [pipx](https://pipx.pypa.io/) (recommended for command-line tools):
 
-    pipx install git+https://github.com/StevenTomer/spacegraph
+    pipx install spacegraph-cli
 
 Or with pip:
 
-    pip install git+https://github.com/StevenTomer/spacegraph
+    pip install spacegraph-cli
+
+Either way the command is `spacegraph`. To install the latest code from
+GitHub instead:
+
+    pipx install git+https://github.com/StevenTomer/spacegraph
 
 Requires Python 3.10 or newer.
 
