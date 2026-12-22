@@ -103,3 +103,69 @@ def test_cli_defaults_to_current_folder(tmp_path, monkeypatch):
 def test_cli_rejects_missing_folder(tmp_path):
     with pytest.raises(SystemExit):
         main([str(tmp_path / "nope")])
+
+
+def make_flat(tmp_path):
+    for i, d in enumerate(("small", "large", "medium")):
+        (tmp_path / d).mkdir()
+        (tmp_path / d / "x.bin").write_bytes(os.urandom(50_000 * (1 + 2 * (i == 1) + (i == 2))))
+    (tmp_path / "file.txt").write_bytes(os.urandom(10_000))
+    return tmp_path
+
+
+async def test_list_panel(tmp_path):
+    from spacegraph.sizelist import SizeList
+    app = SpacegraphApp(str(make_flat(tmp_path)))
+    async with app.run_test(size=(120, 30)) as pilot:
+        tm = await scanned(app, pilot)
+        lst = app.query_one(SizeList)
+        assert not app.list_visible
+        await pilot.press("l")
+        await pilot.pause(0.1)
+        assert app.list_visible and lst.has_focus
+        names = [lst.node_for_key(k).name for k in lst.rows]
+        assert names == ["large", "medium", "small", "file.txt"]  # largest first
+        # Moving through the list selects in the map.
+        await pilot.press("down")
+        await pilot.pause(0.1)
+        assert tm.selected.name == "medium"
+        # Enter on a folder zooms into it, and the list follows.
+        await pilot.press("enter")
+        await pilot.pause(0.1)
+        assert tm.view.name == "medium"
+        assert [lst.node_for_key(k).name for k in lst.rows] == ["x.bin"]
+        # Zooming out keeps the folder we came from selected in both.
+        await pilot.press("backspace")
+        await pilot.pause(0.1)
+        assert tm.view is app.root and tm.selected.name == "medium"
+        assert lst.node_at_cursor().name == "medium"
+        # Selecting in the map moves the list cursor, including for deeper items.
+        small = next(c for c in app.root.children if c.name == "small")
+        tm.select(small.children[0])
+        await pilot.pause(0.1)
+        assert lst.node_at_cursor() is small
+        assert tm.selected is small.children[0]  # the deeper selection is kept
+        # The map shrinks to make room, and gets it back when the list is hidden.
+        assert tm.size.width < 100
+        await pilot.press("escape")  # back to the root is a no-op; list stays
+        await pilot.press("l")
+        await pilot.pause(0.1)
+        assert not app.list_visible and tm.size.width == 120
+
+
+def test_bar():
+    from spacegraph.sizelist import bar
+    assert bar(1.0, 4) == "████"
+    assert bar(0.0, 4) == "    "
+    assert bar(0.5, 4) == "██  "
+    assert bar(0.5 + 1 / 32, 4) == "██▏ "
+
+
+async def test_list_cursor_stays_at_top_without_selection(tmp_path):
+    app = SpacegraphApp(str(make_flat(tmp_path)), show_list=True)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await scanned(app, pilot)
+        app.list.show(app.root)  # as a scan tick would, after sizes change
+        app._refresh_list()
+        await pilot.pause(0.1)
+        assert app.list.cursor_row == 0 and app.map.selected is None

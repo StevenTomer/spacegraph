@@ -26,6 +26,7 @@ Requires Python 3.10 or newer.
     spacegraph ~/Downloads
     spacegraph -d 6 /     # draw six levels deep
     spacegraph -x /       # also cross into other mounted filesystems
+    spacegraph -l         # start with the sorted list panel open
 
 The map fills in while the scan runs.
 
@@ -35,12 +36,16 @@ The map fills in while the scan runs.
 | arrows | move the selection between boxes |
 | Enter / Backspace | zoom in / out |
 | `+` / `-` | draw more / fewer levels (past 12 means all) |
+| `l` | show or hide the list of the current folder's contents, largest first |
+| Tab | switch between the map and the list |
 | `o` | open with the system's default app |
 | `d` | move to the trash (asks first) |
 | `r` | rescan the current view |
 | `q` | quit |
 
-Shaded `+N small` blocks gather up items too small to draw on their own.
+Shaded `+N small` blocks gather up items too small to draw on their own;
+the list panel shows everything, including what's in them. Moving through
+the list selects in the map, and Enter on a folder zooms into it.
 
 ## Notes
 

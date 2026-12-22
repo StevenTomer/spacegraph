@@ -12,10 +12,11 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Footer, Label, Static
+from textual.widgets import Button, DataTable, Footer, Label, Static
 
 from .scan import Node, Scanner, fmt_size
 from . import __version__
+from .sizelist import SizeList
 from .treemap import DEFAULT_DEPTH, Treemap
 
 MAX_DEPTH = 12  # one step past this means "no limit"
@@ -67,6 +68,7 @@ class SpacegraphApp(App):
     TITLE = "spacegraph"
     CSS = """
     #crumb, #status { height: 1; padding: 0 1; background: $panel; }
+    #main { height: 1fr; }
     """
     BINDINGS = [
         Binding("enter", "zoom_in", "Zoom in"),
@@ -77,37 +79,65 @@ class SpacegraphApp(App):
         Binding("down", "move(0, 1)", show=False),
         Binding("plus,equals_sign", "depth(1)", "Deeper"),
         Binding("minus", "depth(-1)", "Shallower"),
+        Binding("l", "toggle_list", "List"),
         Binding("o", "open", "Open"),
         Binding("d", "trash", "Trash"),
         Binding("r", "rescan", "Rescan"),
         Binding("q", "quit", "Quit"),
     ]
 
-    def __init__(self, path: str, one_filesystem: bool = True, depth: int = DEFAULT_DEPTH):
+    def __init__(self, path: str, one_filesystem: bool = True, depth: int = DEFAULT_DEPTH,
+                 show_list: bool = False):
         super().__init__()
         self.one_filesystem = one_filesystem
         self.depth = depth
+        self.show_list = show_list
         self.scanner = Scanner(path, one_filesystem)
         self.root = self.scanner.root
         self.rescan_target: Node | None = None
 
     def compose(self) -> ComposeResult:
         yield Static(id="crumb")
-        yield Treemap(id="map")
+        with Horizontal(id="main"):
+            yield Treemap(id="map")
+            yield SizeList(id="list", classes="" if self.show_list else "-hidden")
         yield Static(id="status")
         yield Footer()
 
     @property
     def map(self) -> Treemap:
-        return self.query_one(Treemap)
+        return self._map
+
+    @property
+    def list(self) -> SizeList:
+        return self._list
+
+    @property
+    def list_visible(self) -> bool:
+        return not self.list.has_class("-hidden")
 
     def on_mount(self) -> None:
+        self._map = self.query_one(Treemap)
+        self._list = self.query_one(SizeList)
         self.map.max_depth = self.depth
-        self.map.show(self.root)
         self.map.focus()
         self._start_scan(self.scanner, None)
         self.set_interval(0.3, self._tick)
+        self._set_view(self.root)
+
+    def _set_view(self, node: Node, select: Node | None = None) -> None:
+        """Show `node` in the map and the list, optionally selecting one item."""
+        self.map.show(node)
+        if select is not None:
+            self.map.select(select)
+        self._refresh_list()
+        self._update_crumb()
         self._update_status()
+
+    def _refresh_list(self) -> None:
+        if self.list_visible:
+            self.list.show(self.map.view)
+            self.list.show_node(self.map.selected)
 
     # ---- scanning ---------------------------------------------------------
 
@@ -132,6 +162,7 @@ class SpacegraphApp(App):
             self.rescan_target = None
         self.map.hover = self.map.selected = None
         self.map.relayout()
+        self._refresh_list()
         self._update_crumb()
         self._update_status()
         msg = f"Scanned {scanner.files:,} files in {scanner.dirs:,} folders in {scanner.elapsed:.1f}s"
@@ -140,8 +171,11 @@ class SpacegraphApp(App):
         self.notify(msg)
 
     def _tick(self) -> None:
+        if not self.screen.is_attached:
+            return
         if self.scanning and self.rescan_target is None:
             self.map.relayout()
+            self._refresh_list()
         self._update_crumb()
 
     # ---- status lines -----------------------------------------------------
@@ -186,6 +220,24 @@ class SpacegraphApp(App):
 
     def on_treemap_selection_changed(self, event: Treemap.SelectionChanged) -> None:
         self._update_status()
+        if self.list_visible:
+            self.list.show_node(event.node)
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        # Only the user moving through the list drives the selection; cursor moves
+        # made while rebuilding the list or following the map do not.
+        if not self.list.has_focus or event.cursor_row != self.list.cursor_row:
+            return  # not from the user, or stale: the cursor has moved on since
+        node = self.list.node_for_key(event.row_key)
+        sel = self.map.selected
+        # Keep a deeper selection inside this row's item; otherwise follow the list.
+        if node is not None and not (sel is not None and sel.is_within(node)):
+            self.map.select(node)
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        node = self.list.node_for_key(event.row_key)
+        if node is not None and node.is_dir:
+            self._zoom_to(node)
 
     def on_treemap_zoom_requested(self, event: Treemap.ZoomRequested) -> None:
         self._zoom_to(event.node)
@@ -200,9 +252,7 @@ class SpacegraphApp(App):
             node = node.parent
         if node is None or node is self.map.view:
             return
-        self.map.show(node)
-        self._update_crumb()
-        self._update_status()
+        self._set_view(node)
 
     def action_zoom_in(self) -> None:
         node = self._target()
@@ -212,10 +262,7 @@ class SpacegraphApp(App):
     def action_zoom_out(self) -> None:
         view = self.map.view
         if view.parent is not None:
-            self.map.show(view.parent)
-            self.map.select(view)
-            self._update_crumb()
-            self._update_status()
+            self._set_view(view.parent, select=view)
 
     def action_depth(self, delta: int) -> None:
         depth = self.map.max_depth
@@ -227,6 +274,15 @@ class SpacegraphApp(App):
         self.map.max_depth = 0 if depth > MAX_DEPTH else max(1, depth)
         self.map.relayout()
         self._update_crumb()
+
+    def action_toggle_list(self) -> None:
+        lst = self.list
+        lst.toggle_class("-hidden")
+        if self.list_visible:
+            self._refresh_list()
+            lst.focus()
+        else:
+            self.map.focus()
 
     def action_move(self, dx: int, dy: int) -> None:
         self.map.move_selection(dx, dy)
@@ -276,9 +332,7 @@ class SpacegraphApp(App):
         if view.is_within(node):
             view = node.parent
         node.detach()
-        self.map.show(view)
-        self._update_crumb()
-        self._update_status()
+        self._set_view(view)
         self.notify(f"Moved {node.name} to trash ({fmt_size(node.size)})")
 
     def action_rescan(self) -> None:
@@ -297,6 +351,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("-d", "--depth", type=int, default=DEFAULT_DEPTH, metavar="N",
                     help=f"folder levels to draw, 0 for all (default: {DEFAULT_DEPTH}; "
                          "change it with + and - while running)")
+    ap.add_argument("-l", "--list", action="store_true",
+                    help="start with the sorted list panel open (toggle it with l)")
     ap.add_argument("-x", "--cross-filesystems", action="store_true",
                     help="also descend into other mounted filesystems")
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
@@ -306,7 +362,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.depth < 0:
         ap.error("--depth must be 0 or more")
     SpacegraphApp(args.path, one_filesystem=not args.cross_filesystems,
-                  depth=min(args.depth, MAX_DEPTH) if args.depth else 0).run()
+                  depth=min(args.depth, MAX_DEPTH) if args.depth else 0,
+                  show_list=args.list).run()
 
 
 if __name__ == "__main__":
