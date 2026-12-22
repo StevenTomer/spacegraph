@@ -18,7 +18,7 @@ Or with pip:
 
     pip install git+https://github.com/StevenTomer/spacegraph
 
-Requires Python 3.9 or newer.
+Requires Python 3.10 or newer.
 
 ## Use
 

@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Steven Tomer" }]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = ["textual>=1.0", "send2trash>=1.8"]
 keywords = ["disk usage", "treemap", "tui", "terminal", "spacemonger"]
 classifiers = [
