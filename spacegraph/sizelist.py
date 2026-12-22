@@ -4,8 +4,11 @@ from __future__ import annotations
 from rich.text import Text
 from textual.widgets import DataTable
 
+from rich.style import Style
+
+from .filetypes import category_of
 from .scan import Node, fmt_size
-from .treemap import _clean, fit
+from .treemap import _clean, fit, type_color
 
 MAX_ROWS = 2000
 BAR_WIDTH = 8
@@ -29,6 +32,7 @@ class SizeList(DataTable):
     def __init__(self, **kwargs):
         super().__init__(cursor_type="row", zebra_stripes=True, **kwargs)
         self.view: Node | None = None
+        self.color_mode = "depth"
         self._row_nodes: dict[str, Node] = {}
 
     def on_mount(self) -> None:
@@ -52,11 +56,14 @@ class SizeList(DataTable):
             key = str(id(c))
             self._row_nodes[key] = c
             name = _clean(c.name) + ("/" if c.is_dir else "")
-            style = "bold" if c.is_dir else ""
-            if c.error:
-                style += " red"
+            if c.is_dir:
+                style = Style(bold=True, color="red" if c.error else None)
+            elif self.color_mode == "type":
+                style = Style(color=type_color(category_of(c.name)))
+            else:
+                style = Style()
             self.add_row(
-                Text(fit(name, self.NAME_WIDTH), style=style.strip()),
+                Text(fit(name, self.NAME_WIDTH), style=style),
                 Text(fmt_size(c.size), justify="right"),
                 Text(f"{100 * c.size / total:.1f}", justify="right"),
                 Text(bar(c.size / largest), style="cyan"),

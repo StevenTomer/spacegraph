@@ -27,6 +27,7 @@ Requires Python 3.10 or newer.
     spacegraph -d 6 /     # draw six levels deep
     spacegraph -x /       # also cross into other mounted filesystems
     spacegraph -l         # start with the sorted list panel open
+    spacegraph -c type    # color by file type
 
 The map fills in while the scan runs.
 
@@ -37,6 +38,7 @@ The map fills in while the scan runs.
 | Enter / Backspace | zoom in / out |
 | `+` / `-` | draw more / fewer levels (past 12 means all) |
 | `l` | show or hide the list of the current folder's contents, largest first |
+| `c` | color by folder depth or by file type |
 | Tab | switch between the map and the list |
 | `o` | open with the system's default app |
 | `d` | move to the trash (asks first) |
@@ -46,6 +48,15 @@ The map fills in while the scan runs.
 Shaded `+N small` blocks gather up items too small to draw on their own;
 the list panel shows everything, including what's in them. Moving through
 the list selects in the map, and Enter on a folder zooms into it.
+
+## Colors
+
+By default each nesting level gets its own color. Press `c` to color by file
+type instead: video, audio, image, archive, document, code, program, data,
+font and other. Folders turn gray so the file colors stand out. A folder
+drawn without its contents (at the depth limit, or too small to open up) and
+each `+N small` block take the color of the type that fills most of them. A
+legend under the map totals each type within the current view.
 
 ## Notes
 

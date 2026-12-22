@@ -169,3 +169,54 @@ async def test_list_cursor_stays_at_top_without_selection(tmp_path):
         app._refresh_list()
         await pilot.pause(0.1)
         assert app.list.cursor_row == 0 and app.map.selected is None
+
+
+async def test_color_by_type(tmp_path):
+    (tmp_path / "media").mkdir()
+    (tmp_path / "media" / "clip.mp4").write_bytes(os.urandom(300_000))
+    (tmp_path / "notes.txt").write_bytes(os.urandom(100_000))
+    app = SpacegraphApp(str(tmp_path), show_list=True)
+    async with app.run_test(size=(120, 30)) as pilot:
+        tm = await scanned(app, pilot)
+        legend = app.query_one("#legend")
+        assert not legend.display
+        clip = tm.view.children[0] if tm.view.children[0].name == "media" else tm.view.children[1]
+        clip = clip.children[0]
+        x0, y0, _, _ = tm._rects[id(clip)][1]
+        await pilot.press("c")
+        await pilot.pause(0.3)
+        assert tm.color_mode == "type" and app.list.color_mode == "type"
+        assert legend.display
+        text = str(legend.render())
+        assert text.index("video") < text.index("document")  # largest first
+        # The video file's frame now uses the video hue; its folder is gray.
+        key = tm._keys[y0][x0]
+        assert key[:2] == (0.00, 1.0)
+        media = clip.parent
+        mx, my, _, _ = tm._rects[id(media)][1]
+        assert tm._keys[my][mx][1] == 0.0
+        await pilot.press("c")
+        await pilot.pause(0.1)
+        assert tm.color_mode == "depth" and not legend.display
+
+
+async def test_collapsed_boxes_take_their_main_type(tmp_path):
+    deep = tmp_path / "a" / "b" / "c"
+    deep.mkdir(parents=True)
+    for i in range(3):
+        (deep / f"song{i}.mp3").write_bytes(os.urandom(100_000))
+    (deep / "cover.jpg").write_bytes(os.urandom(20_000))
+    (tmp_path / "other.txt").write_bytes(os.urandom(40_000))
+    app = SpacegraphApp(str(tmp_path), depth=1, color_mode="type")
+    async with app.run_test(size=(100, 30)) as pilot:
+        tm = await scanned(app, pilot)
+        a = next(c for c in app.root.children if c.name == "a")
+        x0, y0, _, _ = tm._rects[id(a)][1]
+        h, sat, kind, _ = tm._keys[y0][x0]
+        assert kind == "sum" and h == 0.83 and sat > 0  # audio, the bulk of "a"
+        assert tm.type_sums(a)[1] == sum(c.size for c in a.children[0].children[0].children
+                                         if c.name.endswith(".mp3"))
+        await pilot.press("plus", "plus", "plus")  # expanded folders turn gray
+        await pilot.pause(0.1)
+        x0, y0, _, _ = tm._rects[id(a)][1]
+        assert tm._keys[y0][x0][1] == 0.0

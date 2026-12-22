@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 
+from rich.style import Style
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
@@ -16,8 +17,9 @@ from textual.widgets import Button, DataTable, Footer, Label, Static
 
 from .scan import Node, Scanner, fmt_size
 from . import __version__
+from . import filetypes
 from .sizelist import SizeList
-from .treemap import DEFAULT_DEPTH, Treemap
+from .treemap import DEFAULT_DEPTH, Treemap, type_color
 
 MAX_DEPTH = 12  # one step past this means "no limit"
 
@@ -69,6 +71,8 @@ class SpacegraphApp(App):
     CSS = """
     #crumb, #status { height: 1; padding: 0 1; background: $panel; }
     #main { height: 1fr; }
+    #legend { height: 1; padding: 0 1; background: $panel; }
+    #legend.-hidden { display: none; }
     """
     BINDINGS = [
         Binding("enter", "zoom_in", "Zoom in"),
@@ -80,6 +84,7 @@ class SpacegraphApp(App):
         Binding("plus,equals_sign", "depth(1)", "Deeper"),
         Binding("minus", "depth(-1)", "Shallower"),
         Binding("l", "toggle_list", "List"),
+        Binding("c", "toggle_colors", "Colors"),
         Binding("o", "open", "Open"),
         Binding("d", "trash", "Trash"),
         Binding("r", "rescan", "Rescan"),
@@ -87,8 +92,9 @@ class SpacegraphApp(App):
     ]
 
     def __init__(self, path: str, one_filesystem: bool = True, depth: int = DEFAULT_DEPTH,
-                 show_list: bool = False):
+                 show_list: bool = False, color_mode: str = "depth"):
         super().__init__()
+        self.color_mode = color_mode
         self.one_filesystem = one_filesystem
         self.depth = depth
         self.show_list = show_list
@@ -101,6 +107,7 @@ class SpacegraphApp(App):
         with Horizontal(id="main"):
             yield Treemap(id="map")
             yield SizeList(id="list", classes="" if self.show_list else "-hidden")
+        yield Static(id="legend", classes="" if self.color_mode == "type" else "-hidden")
         yield Static(id="status")
         yield Footer()
 
@@ -120,6 +127,11 @@ class SpacegraphApp(App):
         self._map = self.query_one(Treemap)
         self._list = self.query_one(SizeList)
         self.map.max_depth = self.depth
+        self.map.color_mode = self.list.color_mode = self.color_mode
+        self._ticks = 0
+        self._legend_cache: dict[int, tuple[Node, list[int]]] = {}
+        # While the first scan grows the tree, totals would go stale at once.
+        self.map.summarize_types = False
         self.map.focus()
         self._start_scan(self.scanner, None)
         self.set_interval(0.3, self._tick)
@@ -131,8 +143,56 @@ class SpacegraphApp(App):
         if select is not None:
             self.map.select(select)
         self._refresh_list()
+        self._update_legend()
         self._update_crumb()
         self._update_status()
+
+    def on_resize(self) -> None:
+        self.call_after_refresh(self._update_legend)  # it may now fit, or not
+
+    def _update_legend(self, fresh: bool = False) -> None:
+        """Show per-type totals for the view, summed in a thread and cached."""
+        if self.color_mode != "type":
+            return
+        view = self.map.view
+        cached = self._legend_cache.get(id(view))
+        if cached is not None and not fresh and cached[0] is view:
+            self._show_legend(view, cached[1])
+        else:
+            self._sum_types(view)
+
+    @work(thread=True, exclusive=True, group="legend")
+    def _sum_types(self, view: Node) -> None:
+        sums = filetypes.totals(view)
+        self.call_from_thread(self._types_summed, view, sums)
+
+    def _types_summed(self, view: Node, sums: list[int]) -> None:
+        if not self.scanning:
+            self._legend_cache[id(view)] = (view, sums)
+        if view is self.map.view:
+            self._show_legend(view, sums)
+
+    def _show_legend(self, view: Node, sums: list[int]) -> None:
+        legend = self.query_one("#legend", Static)
+        total = sum(sums) or 1
+        order = [i for i in sorted(range(len(sums)), key=lambda i: -sums[i]) if sums[i]]
+
+        def build(percent: bool) -> Text:
+            t = Text()
+            for i in order:
+                if t:
+                    t.append("   ")
+                t.append("■ ", style=Style(color=type_color(i)))
+                t.append(filetypes.NAMES[i], style="bold")
+                t.append(f" {fmt_size(sums[i])}")
+                if percent:
+                    t.append(f" {100 * sums[i] / total:.0f}%")
+            return t
+
+        t = build(percent=True)
+        if t.cell_len > legend.size.width - 2:
+            t = build(percent=False)
+        legend.update(t)
 
     def _refresh_list(self) -> None:
         if self.list_visible:
@@ -161,8 +221,12 @@ class SpacegraphApp(App):
             target.replace_contents(scanner.root)
             self.rescan_target = None
         self.map.hover = self.map.selected = None
+        self._legend_cache.clear()
+        self.map.clear_type_cache()
+        self.map.summarize_types = True
         self.map.relayout()
         self._refresh_list()
+        self._update_legend()
         self._update_crumb()
         self._update_status()
         msg = f"Scanned {scanner.files:,} files in {scanner.dirs:,} folders in {scanner.elapsed:.1f}s"
@@ -176,6 +240,9 @@ class SpacegraphApp(App):
         if self.scanning and self.rescan_target is None:
             self.map.relayout()
             self._refresh_list()
+            self._ticks += 1
+            if self._ticks % 5 == 0:  # summing every file is the slow part
+                self._update_legend(fresh=True)
         self._update_crumb()
 
     # ---- status lines -----------------------------------------------------
@@ -209,6 +276,9 @@ class SpacegraphApp(App):
             t.append(f"  {fmt_size(n.size)}  {pct:.1f}%")
             if n.is_dir:
                 t.append(f"  {n.count:,} items")
+            elif not n.other:
+                cat = filetypes.category_of(n.name)
+                t.append(f"  {filetypes.NAMES[cat]}", style=Style(color=type_color(cat)))
             if n.error:
                 t.append("  unreadable", style="red")
             if n.mount:
@@ -275,6 +345,14 @@ class SpacegraphApp(App):
         self.map.relayout()
         self._update_crumb()
 
+    def action_toggle_colors(self) -> None:
+        self.color_mode = "type" if self.color_mode == "depth" else "depth"
+        self.map.color_mode = self.list.color_mode = self.color_mode
+        self.query_one("#legend", Static).set_class(self.color_mode != "type", "-hidden")
+        self.map.relayout()
+        self._refresh_list()
+        self._update_legend()
+
     def action_toggle_list(self) -> None:
         lst = self.list
         lst.toggle_class("-hidden")
@@ -332,6 +410,8 @@ class SpacegraphApp(App):
         if view.is_within(node):
             view = node.parent
         node.detach()
+        self._legend_cache.clear()
+        self.map.clear_type_cache()
         self._set_view(view)
         self.notify(f"Moved {node.name} to trash ({fmt_size(node.size)})")
 
@@ -353,6 +433,9 @@ def main(argv: list[str] | None = None) -> None:
                          "change it with + and - while running)")
     ap.add_argument("-l", "--list", action="store_true",
                     help="start with the sorted list panel open (toggle it with l)")
+    ap.add_argument("-c", "--color", choices=["depth", "type"], default="depth",
+                    help="color boxes by folder depth or by file type "
+                         "(default: depth; switch with c while running)")
     ap.add_argument("-x", "--cross-filesystems", action="store_true",
                     help="also descend into other mounted filesystems")
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
@@ -363,7 +446,7 @@ def main(argv: list[str] | None = None) -> None:
         ap.error("--depth must be 0 or more")
     SpacegraphApp(args.path, one_filesystem=not args.cross_filesystems,
                   depth=min(args.depth, MAX_DEPTH) if args.depth else 0,
-                  show_list=args.list).run()
+                  show_list=args.list, color_mode=args.color).run()
 
 
 if __name__ == "__main__":

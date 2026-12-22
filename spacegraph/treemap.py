@@ -13,6 +13,7 @@ from textual.message import Message
 from textual.strip import Strip
 from textual.widget import Widget
 
+from .filetypes import OTHER, category_of, hue_sat, totals
 from .scan import Node, fmt_size
 from .squarify import squarify
 
@@ -39,25 +40,33 @@ def _rgb(h: float, l: float, s: float) -> Color:
 def style_for(key: tuple | None, state: int) -> Style:
     if key is None:
         return Style()
-    depth, kind, role = key
-    h = HUES[depth % len(HUES)]
-    bg_l, bg_s = {"dir": (0.16, 0.35), "file": (0.30, 0.40)}.get(kind, (0.13, 0.12))
+    h, sat, kind, role = key  # sat scales saturation: 0 gives grays
+    # "sum": a folder or "+N small" block colored by the file type filling it most
+    bg_l, bg_s = {"dir": (0.16, 0.35), "file": (0.30, 0.40),
+                  "sum": (0.22, 0.40)}.get(kind, (0.13, 0.12))
+    bg_s *= sat
     if state == HOVER:
         bg_l += 0.10
     elif state == SELECTED:
         bg_l += 0.07
     bold = False
     if role == BORDER:
-        fg = _rgb(h, 0.60, 0.50)
+        fg = _rgb(h, 0.60, 0.50 * sat)
     elif role == LABEL:
-        fg = _rgb(h, 0.88, 0.60) if kind != "other" else _rgb(h, 0.62, 0.15)
-        bold = kind == "dir"
+        fg = _rgb(h, 0.88, 0.60 * sat) if kind != "other" else _rgb(h, 0.62, 0.15 * sat)
+        bold = kind in ("dir", "sum")
     else:
-        fg = _rgb(h, 0.40, 0.25)
+        fg = _rgb(h, 0.40, 0.25 * sat)
     if state == SELECTED and role != FILL:
         fg = Color.from_rgb(255, 215, 0)
         bold = True
     return Style(color=fg, bgcolor=_rgb(h, bg_l, bg_s), bold=bold)
+
+
+def type_color(index: int) -> Color:
+    """A bright swatch color for file category `index` (legend and list)."""
+    h, sat = hue_sat(index)
+    return _rgb(h, 0.62, 0.65 * sat)
 
 
 def _kind(n: Node) -> str:
@@ -110,6 +119,9 @@ class Treemap(Widget, can_focus=True):
         self.hover: Node | None = None
         self.selected: Node | None = None
         self.max_depth = DEFAULT_DEPTH
+        self.color_mode = "depth"  # or "type"
+        self.summarize_types = True  # color collapsed boxes by their main type
+        self._type_cache: dict[int, tuple[Node, list[int]]] = {}
         self._w = self._h = 0
         self._chars: list[list[str]] = []
         self._keys: list[list[tuple | None]] = []
@@ -186,22 +198,66 @@ class Treemap(Widget, can_focus=True):
                 return text
         return ""
 
+    def clear_type_cache(self) -> None:
+        """Forget per-folder type totals; call when the tree changes."""
+        self._type_cache.clear()
+
+    def type_sums(self, node: Node) -> list[int]:
+        """Bytes per file category under `node` (cached for folders)."""
+        if node.other:  # a "+N small" block: its items are kept in .children
+            acc = [0] * (OTHER + 1)
+            for c in node.children:
+                for i, v in enumerate(self.type_sums(c)):
+                    acc[i] += v
+            return acc
+        if not node.is_dir:
+            sums = [0] * (OTHER + 1)
+            sums[category_of(node.name)] = node.size
+            return sums
+        hit = self._type_cache.get(id(node))
+        if hit is not None and hit[0] is node:
+            return hit[1]
+        sums = totals(node)
+        self._type_cache[id(node)] = (node, sums)
+        return sums
+
+    def _hue_sat(self, node: Node, depth: int, collapsed: bool) -> tuple[float, float]:
+        if self.color_mode != "type":
+            return HUES[depth % len(HUES)], 1.0
+        if not node.is_dir and not node.other:
+            return hue_sat(category_of(node.name))
+        if collapsed and self.summarize_types:
+            sums = self.type_sums(node)
+            main = max(range(len(sums)), key=sums.__getitem__)
+            if sums[main] and main != OTHER:
+                h, sat = hue_sat(main)
+                return h, 0.7 * sat
+        return 0.0, 0.0  # gray folders let the file colors stand out
+
     def _draw(self, node: Node, x0: int, y0: int, x1: int, y1: int, depth: int) -> None:
         w, h = x1 - x0, y1 - y0
         if w <= 0 or h <= 0:
             return
         self._rects[id(node)] = (node, (x0, y0, x1, y1))
         kind = _kind(node)
+        # Collapsed: drawn without its contents, so it stands for all of them.
+        collapsed = bool(node.other) or (node.is_dir and (
+            w < 3 or h < 3 or bool(self.max_depth and depth >= self.max_depth)))
+        hs = self._hue_sat(node, depth, collapsed)
+        style_kind = kind
+        if self.color_mode == "type" and kind != "file" and hs[1] > 0:
+            style_kind = "sum"
 
         if w < 3 or h < 2:  # too small for a frame: a shaded patch
-            key = (depth, "other", FILL)
+            tiny = "file" if self.color_mode == "type" and hs[1] > 0 else "other"
+            key = (*hs, tiny, FILL)
             for y in range(y0, y1):
                 for x in range(x0, x1):
                     self._put(x, y, "░", key, node)
             return
 
-        b = (depth, kind, BORDER)
-        f = (depth, kind, FILL)
+        b = (*hs, style_kind, BORDER)
+        f = (*hs, style_kind, FILL)
         self._put(x0, y0, "╭", b, node)
         self._put(x1 - 1, y0, "╮", b, node)
         self._put(x0, y1 - 1, "╰", b, node)
@@ -212,7 +268,7 @@ class Treemap(Widget, can_focus=True):
         for y in range(y0 + 1, y1 - 1):
             self._put(x0, y, "│", b, node)
             self._put(x1 - 1, y, "│", b, node)
-        self._text(x0 + 1, y0, self._label(node, w - 2), w - 2, (depth, kind, LABEL), node)
+        self._text(x0 + 1, y0, self._label(node, w - 2), w - 2, (*hs, style_kind, LABEL), node)
 
         ix0, iy0, ix1, iy1 = x0 + 1, y0 + 1, x1 - 1, y1 - 1
         fill_ch = "░" if kind == "other" else " "
@@ -238,18 +294,19 @@ class Treemap(Widget, can_focus=True):
         total = sum(c.size for c in kids)
         scale = (x1 - x0) * (y1 - y0) / total
         shown: list[Node] = []
-        rest_size = rest_n = 0
+        rest: list[Node] = []
         for c in kids:
             if len(shown) < MAX_CHILDREN and c.size * scale >= MIN_AREA:
                 shown.append(c)
             else:
-                rest_size += c.size
-                rest_n += 1
-        if rest_n == 1 and rest_size * scale >= 1:
-            shown.append(kids[-1])
-        elif rest_n:
+                rest.append(c)
+        rest_size = sum(c.size for c in rest)
+        if len(rest) == 1 and rest_size * scale >= 1:
+            shown.append(rest[0])
+        elif rest:
             other = Node("", False, node)  # not added to node.children
-            other.size, other.other = rest_size, rest_n
+            other.size, other.other = rest_size, len(rest)
+            other.children = rest  # only for summing their file types
             shown.append(other)
             shown.sort(key=lambda c: c.size, reverse=True)
 
