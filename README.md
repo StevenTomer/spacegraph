@@ -1,5 +1,7 @@
 # spacegraph
 
+[![PyPI](https://img.shields.io/pypi/v/spacegraph-cli)](https://pypi.org/project/spacegraph-cli/)
+
 A disk-usage treemap for the terminal, in the spirit of SpaceMonger. Every
 folder is a box sized by how much disk space it takes up, with its contents
 nested inside, so the space hogs stand out at a glance.
