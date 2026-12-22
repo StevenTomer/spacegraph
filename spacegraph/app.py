@@ -126,6 +126,10 @@ class SpacegraphApp(App):
     def on_mount(self) -> None:
         self._map = self.query_one(Treemap)
         self._list = self.query_one(SizeList)
+        # Looked up once: timers can fire while the screen is being torn down.
+        self._crumb = self.query_one("#crumb", Static)
+        self._status = self.query_one("#status", Static)
+        self._legend = self.query_one("#legend", Static)
         self.map.max_depth = self.depth
         self.map.color_mode = self.list.color_mode = self.color_mode
         self._ticks = 0
@@ -173,7 +177,7 @@ class SpacegraphApp(App):
             self._show_legend(view, sums)
 
     def _show_legend(self, view: Node, sums: list[int]) -> None:
-        legend = self.query_one("#legend", Static)
+        legend = self._legend
         total = sum(sums) or 1
         order = [i for i in sorted(range(len(sums)), key=lambda i: -sums[i]) if sums[i]]
 
@@ -258,7 +262,7 @@ class SpacegraphApp(App):
             s = self.scanner
             t.append(f"  scanning… {s.files:,} files, {s.dirs:,} folders, {s.elapsed:.0f}s",
                      style="italic yellow")
-        self.query_one("#crumb", Static).update(t)
+        self._crumb.update(t)
 
     def _update_status(self) -> None:
         n = self.map.hover or self.map.selected
@@ -283,7 +287,7 @@ class SpacegraphApp(App):
                 t.append("  unreadable", style="red")
             if n.mount:
                 t.append("  other filesystem (r to scan it)", style="yellow")
-        self.query_one("#status", Static).update(t)
+        self._status.update(t)
 
     def on_treemap_hover_changed(self, event: Treemap.HoverChanged) -> None:
         self._update_status()
@@ -348,7 +352,7 @@ class SpacegraphApp(App):
     def action_toggle_colors(self) -> None:
         self.color_mode = "type" if self.color_mode == "depth" else "depth"
         self.map.color_mode = self.list.color_mode = self.color_mode
-        self.query_one("#legend", Static).set_class(self.color_mode != "type", "-hidden")
+        self._legend.set_class(self.color_mode != "type", "-hidden")
         self.map.relayout()
         self._refresh_list()
         self._update_legend()
