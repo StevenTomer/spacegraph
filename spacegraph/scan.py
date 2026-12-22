@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import stat
 import threading
 import time
@@ -13,7 +14,7 @@ _REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
 
 class Node:
     __slots__ = ("name", "is_dir", "parent", "children", "size", "count",
-                 "error", "mount", "other")
+                 "error", "mount", "other", "remote")
 
     def __init__(self, name: str, is_dir: bool, parent: "Node | None" = None):
         self.name = name
@@ -25,6 +26,7 @@ class Node:
         self.error = False  # directory could not be read
         self.mount = False  # another filesystem, not descended into
         self.other = 0      # >0: placeholder for this many small items
+        self.remote = None  # on a root: the RemoteTarget it was scanned from
 
     def path(self) -> str:
         parts = []
@@ -33,6 +35,8 @@ class Node:
             parts.append(n.name)
             n = n.parent
         parts.append(n.name)
+        if n.remote is not None:  # remote paths always use "/"
+            return posixpath.join(*reversed(parts))
         return os.path.join(*reversed(parts))
 
     def ancestors(self):

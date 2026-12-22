@@ -188,7 +188,9 @@ class Treemap(Widget, can_focus=True):
             candidates = [f" +{n} small {size} ", f" +{n} small ", f" +{n} "]
         else:
             name = _clean(node.name)
-            if node.is_dir and node.parent is not None:
+            if node.parent is None and node.remote is not None:
+                name = _clean(node.remote.label(node.name))
+            elif node.is_dir and node.parent is not None:
                 name += "/"
             candidates = [f" {name} {size} ", f" {name} "]
             if width - 2 >= MIN_NAME + 1:

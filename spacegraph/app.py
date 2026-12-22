@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 
@@ -15,6 +16,7 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Footer, Label, Static
 
+from .remote import RemoteError, RemoteScanner, RemoteTarget, parse_remote
 from .scan import Node, Scanner, fmt_size
 from . import __version__
 from . import filetypes
@@ -31,6 +33,24 @@ def open_path(path: str) -> None:
         cmd = "open" if sys.platform == "darwin" else "xdg-open"
         subprocess.Popen([cmd, path], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+DISK_BAR = 16
+
+
+def disk_bar(part: float, used: float, width: int = DISK_BAR) -> Text:
+    """A bar for the whole disk: this folder bright, other used space gray, free shaded."""
+    part_cells = max(0.0, min(part, 1.0)) * width
+    mine = round(part_cells)
+    if part > 0 and mine == 0:
+        mine = 1  # never let a nonzero folder vanish
+    other = max(0, min(width, round(max(used, part) * width)) - mine)
+    free = max(0, width - mine - other)
+    t = Text()
+    t.append("█" * mine, style="bold cyan")
+    t.append("█" * other, style="grey58")
+    t.append("░" * free, style="grey42")
+    return t
 
 
 class Confirm(ModalScreen[bool]):
@@ -91,14 +111,21 @@ class SpacegraphApp(App):
         Binding("q", "quit", "Quit"),
     ]
 
-    def __init__(self, path: str, one_filesystem: bool = True, depth: int = DEFAULT_DEPTH,
+    def __init__(self, path: str | Scanner, one_filesystem: bool = True, depth: int = DEFAULT_DEPTH,
                  show_list: bool = False, color_mode: str = "depth"):
         super().__init__()
         self.color_mode = color_mode
         self.one_filesystem = one_filesystem
         self.depth = depth
         self.show_list = show_list
-        self.scanner = Scanner(path, one_filesystem)
+        # A Scanner may be passed in: a RemoteScanner is connected before the app starts.
+        self.scanner = path if isinstance(path, Scanner) else Scanner(path, one_filesystem)
+        self.remote: RemoteTarget | None = self.scanner.root.remote
+        # Remote disks are reported by each scan: node id -> (node, (total, used, free))
+        self._remote_disks: dict[int, tuple[Node, tuple[int, int, int]]] = {}
+        if isinstance(self.scanner, RemoteScanner) and self.scanner.disk:
+            root = self.scanner.root
+            self._remote_disks[id(root)] = (root, self.scanner.disk)
         self.root = self.scanner.root
         self.rescan_target: Node | None = None
 
@@ -216,13 +243,60 @@ class SpacegraphApp(App):
 
     @work(thread=True, exclusive=True, group="scan")
     def _scan(self, scanner: Scanner) -> None:
+        if isinstance(scanner, RemoteScanner) and scanner._proc is None:
+            try:
+                scanner.connect(batch=True)  # no prompts: the screen is ours
+            except RemoteError as e:
+                self.call_from_thread(self._connect_failed, scanner, str(e))
+                return
         scanner.run()
         self.call_from_thread(self._scan_finished, scanner)
+
+    def _connect_failed(self, scanner: RemoteScanner, error: str) -> None:
+        """A rescan could not connect without a password: ask in the terminal."""
+        if scanner.needs_login():
+            try:
+                with self.suspend():
+                    print(f"Reconnecting to {scanner.target.dest} to rescan…", flush=True)
+                    fresh = RemoteScanner(scanner.target, self.one_filesystem)
+                    fresh.connect()
+                self._start_scan(fresh, self.rescan_target)
+                return
+            except RemoteError as e:
+                error = str(e)
+            except Exception:  # noqa: BLE001 - suspend is not supported everywhere
+                pass
+        self.scanner.done = True
+        self.rescan_target = None
+        self._update_crumb()
+        self.notify(f"Rescan failed: {error}", severity="error", timeout=10)
+
+    def disk_of(self, node: Node) -> tuple[int, int, int] | None:
+        """(total, used, free) bytes of the disk holding `node`, if known."""
+        if self.remote:
+            n = node
+            while n is not None:
+                hit = self._remote_disks.get(id(n))
+                if hit is not None and hit[0] is n:
+                    return hit[1]
+                n = n.parent
+            return None
+        try:
+            return tuple(shutil.disk_usage(node.path()))
+        except OSError:
+            return None
+
+    def display(self, node: Node) -> str:
+        """A node's path as the user should see it: host:path when remote."""
+        path = node.path()
+        return self.remote.label(path) if self.remote else path
 
     def _scan_finished(self, scanner: Scanner) -> None:
         target = self.rescan_target
         if target is not None:
             target.replace_contents(scanner.root)
+            if isinstance(scanner, RemoteScanner) and scanner.disk:
+                self._remote_disks[id(target)] = (target, scanner.disk)
             self.rescan_target = None
         self.map.hover = self.map.selected = None
         self._legend_cache.clear()
@@ -233,6 +307,9 @@ class SpacegraphApp(App):
         self._update_legend()
         self._update_crumb()
         self._update_status()
+        if getattr(scanner, "lost", False):
+            self.notify("The ssh connection was lost: the results are incomplete.",
+                        severity="error", timeout=10)
         msg = f"Scanned {scanner.files:,} files in {scanner.dirs:,} folders in {scanner.elapsed:.1f}s"
         if scanner.errors:
             msg += f" ({scanner.errors:,} unreadable)"
@@ -254,8 +331,15 @@ class SpacegraphApp(App):
     def _update_crumb(self) -> None:
         view = self.map.view
         t = Text()
-        t.append(view.path(), style="bold")
+        t.append(self.display(view), style="bold")
         t.append(f"  {fmt_size(view.size)}  {view.count:,} items")
+        disk = self.disk_of(view)
+        if disk:
+            total, used, free = disk
+            t.append("   ")
+            t.append_text(disk_bar(view.size / total, used / total))
+            t.append(f" {100 * view.size / total:.1f}% of {fmt_size(total)} disk"
+                     f" · {fmt_size(free)} free")
         depth = self.map.max_depth
         t.append(f"  depth {depth if depth else 'all'}", style="dim")
         if self.scanning:
@@ -274,9 +358,10 @@ class SpacegraphApp(App):
             view = self.map.view
             pct = 100 * n.size / view.size if view.size else 0
             if n.other:
-                t.append(f"{n.other:,} smaller items in {n.parent.path()}")
+                t.append(f"{n.other:,} smaller items in {self.display(n.parent)}")
             else:
-                t.append(n.path() + (os.sep if n.is_dir else ""), style="bold")
+                sep = "/" if self.remote else os.sep
+                t.append(self.display(n) + (sep if n.is_dir else ""), style="bold")
             t.append(f"  {fmt_size(n.size)}  {pct:.1f}%")
             if n.is_dir:
                 t.append(f"  {n.count:,} items")
@@ -369,9 +454,15 @@ class SpacegraphApp(App):
     def action_move(self, dx: int, dy: int) -> None:
         self.map.move_selection(dx, dy)
 
+    def _local_only(self, what: str) -> bool:
+        if self.remote:
+            self.notify(f"{what} only works for folders on this computer.", severity="warning")
+            return False
+        return True
+
     def action_open(self) -> None:
         node = self._target()
-        if node is None:
+        if node is None or not self._local_only("Opening files"):
             return
         path = node.parent.path() if node.other else node.path()
         try:
@@ -381,7 +472,7 @@ class SpacegraphApp(App):
 
     def action_trash(self) -> None:
         node = self._target()
-        if node is None or node.other:
+        if node is None or node.other or not self._local_only("Moving to the trash"):
             return
         if self.scanning:
             self.notify("Wait for the scan to finish first.", severity="warning")
@@ -424,14 +515,20 @@ class SpacegraphApp(App):
             self.notify("A scan is already running.", severity="warning")
             return
         view = self.map.view
-        self._start_scan(Scanner(view.path(), self.one_filesystem), view)
+        if self.remote:
+            target = RemoteTarget(self.remote.dest, view.path(), self.remote.port)
+            self._start_scan(RemoteScanner(target, self.one_filesystem), view)
+        else:
+            self._start_scan(Scanner(view.path(), self.one_filesystem), view)
 
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="spacegraph",
                                  description="Show disk usage as a treemap.")
     ap.add_argument("path", nargs="?", default=".",
-                    help="folder to scan (default: the current folder)")
+                    help="folder to scan (default: the current folder); a folder on "
+                         "another machine can be given as [user@]host:path or "
+                         "ssh://[user@]host[:port]/path")
     ap.add_argument("-d", "--depth", type=int, default=DEFAULT_DEPTH, metavar="N",
                     help=f"folder levels to draw, 0 for all (default: {DEFAULT_DEPTH}; "
                          "change it with + and - while running)")
@@ -444,11 +541,23 @@ def main(argv: list[str] | None = None) -> None:
                     help="also descend into other mounted filesystems")
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     args = ap.parse_args(argv)
-    if not os.path.isdir(args.path):
-        ap.error(f"not a folder: {args.path}")
     if args.depth < 0:
         ap.error("--depth must be 0 or more")
-    SpacegraphApp(args.path, one_filesystem=not args.cross_filesystems,
+    one_fs = not args.cross_filesystems
+    source: str | Scanner = args.path
+    target = parse_remote(args.path)
+    if target is not None:
+        # Connect before the interface starts, so ssh can ask for a password.
+        print(f"Connecting to {target.dest}…", file=sys.stderr, flush=True)
+        source = RemoteScanner(target, one_fs)
+        try:
+            source.connect()
+        except RemoteError as e:
+            print(f"spacegraph: {e}", file=sys.stderr)
+            sys.exit(1)
+    elif not os.path.isdir(args.path):
+        ap.error(f"not a folder: {args.path}")
+    SpacegraphApp(source, one_filesystem=one_fs,
                   depth=min(args.depth, MAX_DEPTH) if args.depth else 0,
                   show_list=args.list, color_mode=args.color).run()
 

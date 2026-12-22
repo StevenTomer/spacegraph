@@ -220,3 +220,25 @@ async def test_collapsed_boxes_take_their_main_type(tmp_path):
         await pilot.pause(0.1)
         x0, y0, _, _ = tm._rects[id(a)][1]
         assert tm._keys[y0][x0][1] == 0.0
+
+
+def test_disk_bar():
+    from spacegraph.app import disk_bar
+    plain = lambda part, used: disk_bar(part, used, 8).plain
+    assert plain(0.0, 0.0) == "░" * 8
+    assert plain(0.5, 0.75) == "██████░░"  # 4 this folder, 2 other used, 2 free
+    bar = disk_bar(0.001, 0.5, 8)
+    assert bar.plain == "████░░░░" and bar.spans[0].end == 1  # a tiny folder still shows
+    assert plain(1.0, 1.0) == "█" * 8
+
+
+async def test_crumb_compares_folder_with_disk(tmp_path):
+    import shutil
+    (tmp_path / "f.bin").write_bytes(os.urandom(10_000))
+    app = SpacegraphApp(str(tmp_path))
+    async with app.run_test(size=(140, 24)) as pilot:
+        await scanned(app, pilot)
+        crumb = str(app._crumb.render())
+        total = shutil.disk_usage(str(tmp_path)).total
+        from spacegraph.scan import fmt_size
+        assert f"of {fmt_size(total)} disk" in crumb and "free" in crumb

@@ -35,8 +35,12 @@ Requires Python 3.10 or newer.
     spacegraph -x /       # also cross into other mounted filesystems
     spacegraph -l         # start with the sorted list panel open
     spacegraph -c type    # color by file type
+    spacegraph me@server:~/work      # a folder on another machine, over ssh
 
-The map fills in while the scan runs.
+The map fills in while the scan runs. The top bar shows how the current
+folder compares with the whole disk it's on: a bar with this folder in
+bright cyan, other used space in gray and free space shaded, then its share
+of the disk and how much is free.
 
 | Key | Action |
 |---|---|
@@ -55,6 +59,24 @@ The map fills in while the scan runs.
 Shaded `+N small` blocks gather up items too small to draw on their own;
 the list panel shows everything, including what's in them. Moving through
 the list selects in the map, and Enter on a folder zooms into it.
+
+## Remote folders
+
+Give a folder on another machine the way `scp` would, or as an ssh URL:
+
+    spacegraph me@server:~/work
+    spacegraph server:/var/log               # a host from ~/.ssh/config
+    spacegraph ssh://me@server:2222/srv/data
+
+spacegraph runs your own `ssh`, so keys, agents, `~/.ssh/config` and jump
+hosts all work, and any password prompt appears before the map opens. The
+remote machine needs `python3`; nothing gets installed there. A small
+scanner is sent over the connection, and only the sizes come back, so even
+large trees load quickly.
+
+On Linux and macOS the connection stays open for ten minutes (an ssh
+control socket in `~/.ssh`), so `r` rescans without logging in again.
+Opening files and moving them to the trash only work for local folders.
 
 ## Colors
 
