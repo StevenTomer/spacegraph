@@ -89,7 +89,7 @@ def test_home_folder(monkeypatch, tmp_path):
 
 def test_missing_folder(tmp_path):
     rs = RemoteScanner(RemoteTarget("fakehost", str(tmp_path / "nope")))
-    with pytest.raises(RemoteError, match="No such file"):
+    with pytest.raises(RemoteError, match="No such file|cannot find"):
         rs.connect()
 
 

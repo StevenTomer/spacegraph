@@ -71,13 +71,14 @@ while q:
             size = usage(s)
             if stat.S_ISDIR(s.st_mode):
                 nid += 1
-                if ONE_FS and s.st_dev != dev:
+                # st_dev and st_ino are 0 in DirEntry.stat() on Windows
+                if ONE_FS and s.st_dev and s.st_dev != dev:
                     w(b"%%d D %%d %%d " %% (pid, nid, size) + e.name + b"\0")
                 else:
                     w(b"%%d d %%d %%d " %% (pid, nid, size) + e.name + b"\0")
                     q.append((nid, p + b"/" + e.name))
             else:
-                if s.st_nlink > 1:
+                if s.st_nlink > 1 and s.st_ino:
                     key = (s.st_dev, s.st_ino)
                     if key in seen:
                         size = 0
